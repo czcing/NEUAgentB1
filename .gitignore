@@ -17,6 +17,18 @@ cli_io/results/
 .DS_Store
 Thumbs.db
 
+# Team-only (excluded from personal)
+code/b2_run_skill.py
+code/b3_tool_layer.py
+code/b4_local_agent_llm.py
+code/b5_memory.py
+code/b5_memory_advanced.py
+code/common/
+skills/
+memory/
+lancedb/
+test_debug.html
+
 # Unrelated
 *.lnk
 code/run_full_demo.py
