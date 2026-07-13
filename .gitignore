@@ -1,0 +1,27 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+
+# IDE
+.vscode/
+.idea/
+
+# CLI results (generated)
+cli_io/results/
+
+# Data files that are generated/runtime
+*.db
+*.sqlite
+*.log
+
+# Environment
+.env
+.env.local
+
+# LanceDB
+lancedb/
+
+# OS
+.DS_Store
+Thumbs.db
