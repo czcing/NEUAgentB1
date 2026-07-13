@@ -277,6 +277,20 @@ cd agent && python agent_api.py
 
 ![系统运行截图2](picture/系统运行截图2.png)
 
+**不同功能运行截图：**
+
+| 多轮对话（流式 polling 输出）| 模型切换（Qwen ↔ DeepSeek）|
+|---|---|
+| ![多轮对话](picture/b1多轮对话.png) | ![模型切换](picture/b1模型切换.png) |
+
+| Token 统计 + 记忆检索 | 规划-执行模式（用户确认卡片）|
+|---|---|
+| ![Token 统计](picture/b1token统计.png) | ![规划模式](picture/b1plan模式.png) |
+
+| 历史压缩（摘要替换旧消息）| 模板切换（tool_master ↔ teacher）|
+|---|---|
+| ![历史压缩](picture/b1进阶压缩.png) | ![模板切换](picture/b1模板切换.png) |
+
 **各模块架构图：**
 
 ![B1 架构](picture/b1.png)

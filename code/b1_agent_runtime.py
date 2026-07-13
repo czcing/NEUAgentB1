@@ -130,7 +130,7 @@ Baseline (PPT Slide 8):
 
 Advanced (PPT Slide 14) — capability-equivalent to ``b1_advanced_agent_runtime``:
   * ``advanced_repl`` — multi-turn interactive REPL with inline ``/commands``.
-  * ``advanced_resume`` — restore a previous ``advanced_repl`` checkpoint and continue.
+  * ``--resume`` — restore a previous session (interactive selection or --resume-session-id).
   * ``advanced_batch`` — run a JSON list of tasks through the baseline ``run_agent``.
 
 The baseline ``run_agent`` is preserved verbatim; advanced features are added on top.
@@ -474,6 +474,11 @@ def _default_outdir() -> str:
 
 def _default_prompts_dir() -> str:
     return _rel("prompts/advanced")
+
+
+# ★ 批量任务默认目录
+DEFAULT_BATCH_INPUT_DIR = PROJECT_ROOT / "data" / "batchTask"     # 存放批处理 JSON
+DEFAULT_BATCH_OUTPUT_DIR = PROJECT_ROOT / "outputs" / "batch"     # 执行结果保存
 
 
 # ---------------------------------------------------------------------------
@@ -1139,57 +1144,95 @@ def _summarise_messages_with_model(model_cfg: str, old_summary: str,
 
 
 def _compress_messages(messages: list[dict], model_cfg: str | None, keep_last_k: int,
-                        mode: str, turn_index: int) -> dict[str, Any]:
+                        mode: str, turn_index: int, *,
+                        _parse_segmented_system=None,
+                        _build_segmented_system=None) -> dict[str, Any]:
     """压缩旧消息为一条摘要，原地修改 messages。
 
+    ★ 对齐 Web (_run_compress) 的逻辑：
+      - 解析 system 分段（template / rules / memory / summary）
+      - 格式化旧消息 → 合并旧摘要 → 一个合并后的 system
+      - 保留最近 k 轮不压缩
 
     Returns:
         dict: {"compressed": True/False, "original_count": ..., ...}
     """
     _ensure_system_placeholder(messages)
 
-    # ① 提取要压缩的旧消息 → 纯文本
-    compressible = _build_compressible_text(messages, keep_last_k)
-    if not compressible:
-        return {"compressed": False, "reason": "not_enough_history", "message_count": len(messages)}
-
-    # ② 按 user 消息计算切割点
+    # ① 按 user 消息计算切割点
     user_indices = [i for i, m in enumerate(messages) if m.get("role") == "user"]
-    cut_until = user_indices[-keep_last_k] if len(user_indices) > keep_last_k else 0
+    keep_last_k_turns = keep_last_k
+    if len(user_indices) <= keep_last_k_turns:
+        return {"compressed": False, "reason": "not_enough_history", "message_count": len(messages)}
+    cut_until = user_indices[-keep_last_k_turns] if keep_last_k_turns > 0 else len(messages)
 
-    # ③ 检查 LLM 是否可用，执行压缩
-    # ★ 始终使用 LLM 压缩（不再 fallback 到直接截断旧消息）
+    # ② 解析 system 分段（外部注入，避免循环导入）
+    old_segments = {"template": "", "rules": "", "memory": "", "summary": ""}
+    if messages[0].get("role") == "system" and _parse_segmented_system is not None:
+        old_segments = _parse_segmented_system(messages[0].get("content") or "")
+
+    # ③ 格式化旧消息为纯文本
+    messages_plain_text = _format_messages_for_summary(messages[:cut_until])
+    if not messages_plain_text.strip():
+        return {"compressed": False, "reason": "empty", "message_count": len(messages)}
+
+    # ④ LLM 可用才压缩
     if mode == "off" or model_cfg is None:
         return {"compressed": False, "reason": "llm_not_available", "message_count": len(messages)}
+
+    # ⑤ 调 LLM 合并旧摘要 + 新消息
     try:
-        # 执行压缩    
-        summary = _summarise_messages_with_model(model_cfg, compressible, mode)
+        summary_text = _summarise_messages_with_model(
+            model_cfg, old_segments["summary"], messages_plain_text, mode,
+        )
     except Exception as exc:
-        # ★ LLM 失败 → 不压缩，保留原文 + 记录错误（让上层决定怎么提示用户）
         print(f"[compress] LLM 失败: {exc}", file=sys.stderr, flush=True)
         return {"compressed": False, "reason": "llm_failed", "error": str(exc),
                 "message_count": len(messages)}
 
-    # ④ 重建 messages：原 system + 摘要 system + 保留的近期消息
-    new_messages: list[dict] = []
-    if messages[0].get("role") == "system":
-        new_messages.append(messages[0])              # 原 system 保留
-    new_messages.append({
-        "role": "system",
-        "content": f"[历史对话摘要，压缩自前 {cut_until} 条消息]\n{summary}",  # 摘要变成新 system
-    })
-    new_messages.extend(messages[cut_until:])          # 保留切割点之后的消息
+    # ⑥ 重建一个合并后的 system（template + memory 原样保留，只替换 summary）
+    if _build_segmented_system is not None:
+        merged_system_content = _build_segmented_system(
+            template_text=old_segments["template"],
+            rules_text=old_segments["rules"],
+            memory_block=old_segments["memory"],
+            summary_text=summary_text,
+        )
+    else:
+        # 没有分段工具时（纯 CLI 独立调用）退化为简单格式
+        merged_system_content = (
+            f"{messages[0].get('content','')}\n\n"
+            f"[历史对话摘要]\n{summary_text}"
+        )
 
-    # ⑤ 原地替换 messages
-    summary_message_count = len(messages)
+    new_messages: list[dict] = [{"role": "system", "content": merged_system_content}]
+
+    # ⑦ 追加保留区间内的消息，过滤掉畸形 assistant
+    for msg in messages[cut_until:]:
+        role = msg.get("role")
+        if role == "assistant":
+            content = (msg.get("content") or "").strip()
+            if content.startswith("{") and content.endswith("}"):
+                try:
+                    json.loads(content)
+                    continue
+                except (json.JSONDecodeError, ValueError):
+                    pass
+            if msg.get("tool_calls"):
+                continue
+        new_messages.append(msg)
+
+    # ⑧ 原地替换
+    old_count = len(messages)
     messages.clear()
-    messages.extend(new_message for new_message in new_messages)
+    messages.extend(new_messages)
     return {
         "compressed": True,
-        "original_count": summary_message_count,      # 压缩前的消息数
-        "compressed_count": len(messages),            # 压缩后的消息数
-        "cut_until": cut_until,                       # 切割点索引
-        "summary_chars": len(summary),                # 摘要字数
+        "original_count": old_count,
+        "compressed_count": len(messages),
+        "cut_until": cut_until,
+        "summary_text": summary_text,   # ★ 返回摘要供上层展示
+        "summary_chars": len(summary_text),
         "mode": mode,
         "timestamp": now_iso(),
     }
@@ -1212,15 +1255,18 @@ def _maybe_auto_compress(state: dict[str, Any]) -> dict[str, Any] | None:
 def _run_compress(state: dict[str, Any]) -> dict[str, Any]:
     """从 REPL state 中提取参数，调用 _compress_messages。
 
-    薄封装：把 state dict 的字段拆成 _compress_messages 的参数。
-    CLI 和 Web API 都通过这个入口触发压缩。
+    CLI 专用：注入分段解析函数，使 CLI 压缩与 Web 对齐。
+    （Web 侧 agent_api._run_compress 直接用本地的同名函数）
     """
+    from agent_api import _parse_segmented_system, _build_segmented_system
     return _compress_messages(
         state["messages"],
         state.get("summary_model_cfg"),
         int(state["compress_keep_last"]),   # 保留最近几轮不压缩
         state["summary_mode"],
         state["turn_index"],
+        _parse_segmented_system=_parse_segmented_system,
+        _build_segmented_system=_build_segmented_system,
     )
 
 
@@ -1321,42 +1367,108 @@ def run_batch_tasks(tasks: list[dict], model_cfg: str, tools_cfg: str,
 
 
 # ---------------------------------------------------------------------------
-# Feature 4 — checkpoint / resume
+# Feature 4 — checkpoint （CLI & Web 共享）
 # ---------------------------------------------------------------------------
+#  session 落盘格式（Web / CLI 统一）：
+#    outputs/sessions/{session_id}/session.json
+#  内部状态字段（以 _ 开头，如 _plan_state）不序列化。
+#  字段取 Web + CLI 两边超集，保证跨端恢复信息不丢。
+
+SESSION_ROOT = PROJECT_ROOT / "outputs" / "sessions"
 
 
-def _save_checkpoint(state: dict[str, Any], outdir: Path) -> Path:
+# ★ 运行时内部字段 — 不序列化到 session.json（不可 JSON 化或恢复时重建）
+_INTERNAL_SESSION_FIELDS = {"template_pool"}
+
+
+def _filter_internal_fields(d: dict[str, Any]) -> dict[str, Any]:
+    """过滤内部状态字段（_ 开头 或 在 _INTERNAL_SESSION_FIELDS 中）。"""
+    return {k: v for k, v in d.items()
+            if not k.startswith("_") and k not in _INTERNAL_SESSION_FIELDS}
+
+
+def save_session(state: dict[str, Any], root: Path = SESSION_ROOT) -> Path:
+    """保存 session 到磁盘：root/{session_id}/session.json。
+
+    自动过滤内部字段（_ 开头），更新 updated_at 时间戳。
+    Web / CLI 共用，保证落盘格式一致、可跨端恢复。
+    """
+    sid = state.get("session_id")
+    if not sid:
+        raise ValueError("state has no session_id — cannot save")
+    outdir = root / sid
     outdir.mkdir(parents=True, exist_ok=True)
-    payload = {
-        "session_id": state["session_id"],
-        "conversation_id": state["conversation_id"],
-        "messages": state["messages"],
-        "system_prompt_key": state["system_prompt_key"],
-        "turn_index": state["turn_index"],
-        "toolset": state["toolset"],
-        "max_turns": state["max_turns"],
-        "selected_memory_ids": state["selected_memory_ids"],
-        "use_global_memory": state["use_global_memory"],
-        "model_cfg": state["model_cfg"],
-        "tools_cfg": state["tools_cfg"],
-        "memory_cfg": state["memory_cfg"],
-        "summary_mode": state["summary_mode"],
-        "compress_keep_last": state["compress_keep_last"],
-        "prompts_dir": state["prompts_dir"],
-        "updated_at": now_iso(),
-    }
-    path = outdir / "checkpoint.json"
+    payload = _filter_internal_fields(state)
+    payload["updated_at"] = now_iso()
+    path = outdir / "session.json"
     write_json(payload, path)
     return path
 
 
-def _load_checkpoint(path: str | Path) -> dict[str, Any]:
-    payload = read_json(resolve_cli_path(path))
-    required = ["session_id", "messages", "system_prompt_key", "turn_index", "toolset"]
-    missing = [f for f in required if f not in payload]
-    if missing:
-        raise ValueError(f"checkpoint missing fields: {missing}")
+def list_sessions(root: Path = SESSION_ROOT) -> list[dict[str, Any]]:
+    """扫描 session 目录 → 按修改时间倒序返回摘要列表。
+
+    每项包含：session_id, updated_at, message_count, model_name,
+    turn_index, toolset, path。
+    """
+    if not root.is_dir():
+        return []
+    results: list[dict[str, Any]] = []
+    for d in root.iterdir():
+        if not d.is_dir():
+            continue
+        meta = d / "session.json"
+        if not meta.is_file():
+            continue
+        try:
+            rec = read_json(meta)
+        except Exception:
+            continue
+        results.append({
+            "session_id": rec.get("session_id", d.name),
+            "updated_at": rec.get("updated_at"),
+            "message_count": len(rec.get("messages", [])),
+            "model_name": rec.get("model_name"),
+            "turn_index": rec.get("turn_index"),
+            "toolset": rec.get("toolset"),
+            "path": str(meta),
+        })
+    results.sort(key=lambda r: r.get("updated_at") or "", reverse=True)
+    return results
+
+
+def load_session(sid: str, root: Path = SESSION_ROOT) -> dict[str, Any]:
+    """读取指定 session → 补齐 Web/CLI 公共字段后返回。
+
+    缺字段给默认值，保证返回的 dict 无论来自 Web 还是 CLI 都有完整字段。
+    """
+    meta = root / sid / "session.json"
+    if not meta.is_file():
+        raise FileNotFoundError(f"session '{sid}' not found at {meta}")
+    payload = read_json(meta)
+    if not isinstance(payload.get("messages"), list):
+        raise ValueError(f"session '{sid}' has no valid messages")
+    # ★ 补齐 Web 路由所需字段（旧 CLI session 可能没有）
+    payload.setdefault("status", "idle")
+    payload.setdefault("toolset", "basic_tools")
+    payload.setdefault("max_turns", 5)
+    payload.setdefault("repl_mode", "mock")
+    payload.setdefault("token_stats", {"input": 0, "output": 0})
+    payload.setdefault("created_at", now_iso())
+    payload.setdefault("updated_at", payload.get("created_at"))
+    payload.setdefault("model_name", None)
+    payload.setdefault("template_key", None)
     return payload
+
+
+def delete_session(sid: str, root: Path = SESSION_ROOT) -> bool:
+    """删除 session 目录，返回是否成功。"""
+    import shutil
+    d = root / sid
+    if d.is_dir():
+        shutil.rmtree(d, ignore_errors=True)
+        return True
+    return False
 
 
 # ---------------------------------------------------------------------------
@@ -1426,7 +1538,7 @@ REPL_BANNER = """
 ╔══════════════════════════════════════════════════════════════════════╗
 ║   B1 Advanced REPL — interactive multi-turn agent                  ║
 ║   Commands: /help  /switch <tpl>  /add <text>  /compress          ║
-║             /save  /status  /quit (/q)                              ║
+║             /batchtask  /resume  /status  /quit (/q)                ║
 ╚══════════════════════════════════════════════════════════════════════╝
 """
 
@@ -1451,29 +1563,55 @@ def _init_repl_state(first_input_path: str, model_cfg: str, tools_cfg: str, memo
                      session_id: str | None, summary_model_cfg: str | None = None,
                      resume_payload: dict | None = None) -> dict[str, Any]:
     if resume_payload is not None:
-        return _init_state_from_checkpoint(resume_payload, repl_mode, summary_mode,
-                                           compress_keep_last, summary_threshold_turns,
-                                           summary_model_cfg)
+        return _init_state_from_session(resume_payload, repl_mode, summary_mode,
+                                        compress_keep_last, summary_threshold_turns,
+                                        summary_model_cfg)
     pool = _load_template_pool(prompts_dir)
+
+    # ★ 无 --input 时：直接启动空对话（用户从 stdin 输入第一问）
+    if not first_input_path:
+        default_key = "tool_master" if "tool_master" in pool else next(iter(pool))
+        system_content = _compose_system_content(pool[default_key])
+        messages: list[dict] = [{"role": "system", "content": system_content}]
+        return {
+            "session_id": session_id or f"repl_{uuid.uuid4().hex[:8]}",
+            "conversation_id": "repl_session",
+            "messages": messages,
+            "system_prompt_key": default_key,
+            "turn_index": 0,
+            "toolset": "basic_tools",
+            "max_turns": 5,
+            "selected_memory_ids": [],
+            "use_global_memory": False,
+            "model_cfg": model_cfg, "tools_cfg": tools_cfg, "memory_cfg": memory_cfg,
+            "summary_mode": summary_mode,
+            "compress_keep_last": compress_keep_last,
+            "summary_threshold_turns": summary_threshold_turns,
+            "prompts_dir": prompts_dir,
+            "summary_model_cfg": summary_model_cfg,
+            "template_pool": pool,
+            "model_name": None, "repl_mode": repl_mode, "status": "idle",
+            "token_stats": {"input": 0, "output": 0},
+            "template_key": None, "created_at": now_iso(),
+        }
+
+    # ★ 有 --input 时：从 runtime_input.json 预载第一问
     first_input = resolve_cli_path(first_input_path)
     runtime_input = read_json(first_input)
 
     from b5_memory import load_memory
 
-    # 高级 B5：无显式 selected_ids 时，自动按 query 检索最相关记忆
     effective_ids = list(runtime_input.get("selected_memory_ids", []))
     if not effective_ids and (runtime_input.get("user_input") or "").strip():
         try:
             effective_ids = auto_select_memories(memory_cfg, runtime_input.get("user_input", ""))
         except Exception:
-            pass  # 检索失败不阻塞主流程
+            pass
 
     selected_memory = load_memory(
-        memory_cfg,
-        effective_ids,
+        memory_cfg, effective_ids,
         runtime_input.get("use_global_memory", False),
-        runtime_input.get("user_input", ""),
-        None,
+        runtime_input.get("user_input", ""), None,
     )
 
     default_key = "tool_master" if "tool_master" in pool else next(iter(pool))
@@ -1487,7 +1625,7 @@ def _init_repl_state(first_input_path: str, model_cfg: str, tools_cfg: str, memo
         )
         system_content = f"{system_content}\n\n{memory_block}"
 
-    messages: list[dict] = [
+    messages = [
         {"role": "system", "content": system_content},
         {"role": "user", "content": runtime_input.get("user_input", "").strip()},
     ]
@@ -1511,16 +1649,64 @@ def _init_repl_state(first_input_path: str, model_cfg: str, tools_cfg: str, memo
         "prompts_dir": prompts_dir,
         "summary_model_cfg": summary_model_cfg,
         "template_pool": pool,
+        # ★ Web 超集字段 — 新建 session 时也初始化，保证 save_session 落盘完整
+        #   注意：status / template_key / repl_mode / token_stats 是 Web 路由
+        #   get_session / _run_turn 必须读取的字段，CLI 恢复后切到 Web 不能崩
+        "model_name": None,
+        "repl_mode": repl_mode,
+        "status": "idle",
+        "token_stats": {"input": 0, "output": 0},
+        "template_key": None,
+        "created_at": now_iso(),
     }
 
 
-def _init_state_from_checkpoint(payload: dict, repl_mode: str, summary_mode: str,
-                                compress_keep_last: int, summary_threshold_turns: int,
-                                summary_model_cfg: str | None) -> dict[str, Any]:
+def _resume_session_interactive(root: Path = SESSION_ROOT) -> dict[str, Any]:
+    """交互式选择历史 session → 返回加载的 payload（空 dict 表示新建）。"""
+    sessions = list_sessions(root)
+    if not sessions:
+        print("  no previous sessions found — starting fresh.")
+        return {}
+    print("\n  ── previous sessions ──")
+    for i, s in enumerate(sessions, 1):
+        updated = s.get("updated_at", "?")[:19]
+        model = s.get("model_name") or "-"
+        print(f"    {i}. [{s['session_id'][:8]}]  "
+              f"msgs={s.get('message_count', 0)}  "
+              f"model={model}  "
+              f"updated={updated}")
+    print(f"    0. start a new session\n")
+    while True:
+        try:
+            raw = input("  select [0-{}]: ".format(len(sessions))).strip()
+        except (KeyboardInterrupt, EOFError):
+            print()
+            return {}
+        if not raw:
+            continue
+        try:
+            idx = int(raw)
+        except ValueError:
+            print("  please enter a number.")
+            continue
+        if idx == 0:
+            return {}
+        if 1 <= idx <= len(sessions):
+            sid = sessions[idx - 1]["session_id"]
+            print(f"  restoring session {sid[:8]} ...")
+            return load_session(sid, root)
+        print(f"  out of range — enter 0-{len(sessions)}.")
+    return {}
+
+
+def _init_state_from_session(payload: dict, repl_mode: str, summary_mode: str,
+                              compress_keep_last: int, summary_threshold_turns: int,
+                              summary_model_cfg: str | None) -> dict[str, Any]:
+    """从 session.json payload 重建 REPL state（兼容 Web / CLI 两端格式）。"""
     pool = _load_template_pool(payload.get("prompts_dir", str(resolve_cli_path("../prompts/advanced"))))
     messages = payload.get("messages", [])
     if not messages:
-        raise ValueError("checkpoint has no messages")
+        raise ValueError("session has no messages")
     validate_messages(messages)
     return {
         "session_id": payload.get("session_id", f"resumed_{uuid.uuid4().hex[:8]}"),
@@ -1541,11 +1727,28 @@ def _init_state_from_checkpoint(payload: dict, repl_mode: str, summary_mode: str
         "prompts_dir": payload.get("prompts_dir", str(resolve_cli_path("../prompts/advanced"))),
         "summary_model_cfg": summary_model_cfg,
         "template_pool": pool,
+        # ★ Web 超集字段（CLI 旧 checkpoint 没有这些，给出默认值）
+        "model_name": payload.get("model_name"),
+        "repl_mode": payload.get("repl_mode"),
+        "status": payload.get("status", "idle"),
+        "token_stats": payload.get("token_stats", {"input": 0, "output": 0}),
+        "template_key": payload.get("template_key"),
+        "created_at": payload.get("created_at", now_iso()),
     }
 
 
-def _handle_command(state: dict[str, Any], raw: str, outdir: Path | None) -> str | None:
-    """Returns 'quit' to exit, 'handled' to swallow the line, or None to continue as a question."""
+def _handle_command(state: dict[str, Any], raw: str, outdir: Path | None) -> tuple[str, bool] | dict | None:
+    """处理 REPL 内置命令。
+
+    返回值：
+      (action, dirty) 元组：
+        action = 'quit'  → 退出 REPL
+        action = 'handled' → 已消费本行（不是问题）
+        action = 'batch_handled' → /batchtask 专属
+        dirty = True → 命令修改了 state，调用方需要 save_session
+      None → 不是命令，当作用户问题继续
+      dict → 恢复的 session payload（run_repl 用 _init_state_from_session 替换 state）
+    """
     stripped = raw.strip()
     if not stripped.startswith("/") or stripped == "/":
         return None  # not a command
@@ -1559,7 +1762,7 @@ def _handle_command(state: dict[str, Any], raw: str, outdir: Path | None) -> str
 
     if cmd == "/help":
         _print_help(sorted(state["template_pool"].keys()))
-        return "handled"
+        return ("handled", False)
 
     if cmd == "/status":
         print(f"  session  : {state['session_id']}")
@@ -1568,16 +1771,16 @@ def _handle_command(state: dict[str, Any], raw: str, outdir: Path | None) -> str
         print(f"  messages : {len(state['messages'])} entries")
         print(f"  toolset  : {state['toolset']}")
         print(f"  templates: {', '.join(sorted(state['template_pool'].keys()))}")
-        return "handled"
+        return ("handled", False)
 
     if cmd == "/switch":
         target = arg.strip()
         if not target:
             print("  usage: /switch <template_name>")
-            return "handled"
+            return ("handled", False)
         if target not in state["template_pool"]:
             print(f"  unknown template '{target}'. Available: {', '.join(sorted(state['template_pool'].keys()))}")
-            return "handled"
+            return ("handled", False)
         if state["messages"] and state["messages"][0].get("role") == "system":
             state["messages"][0]["content"] = _compose_system_content(state["template_pool"][target])
         else:
@@ -1587,36 +1790,169 @@ def _handle_command(state: dict[str, Any], raw: str, outdir: Path | None) -> str
             })
         state["system_prompt_key"] = target
         print(f"  switched system prompt to [{target}]")
-        return "handled"
+        return ("handled", True)
 
     if cmd == "/add":
         if not arg.strip():
             print("  usage: /add <extra text>")
-            return "handled"
+            return ("handled", False)
         _ensure_system_placeholder(state["messages"])
         state["messages"][0]["content"] = state["messages"][0].get("content", "") + "\n\n" + arg.strip()
         print("  appended extra text to current system prompt")
-        return "handled"
+        return ("handled", True)
 
     if cmd == "/compress":
         print("  compressing history ...")
         record = _run_compress(state)
         if record.get("compressed"):
             print(f"  compressed: {record['original_count']} -> {record['compressed_count']} messages")
+            # ★ 显示压缩后的摘要内容
+            summary = record.get("summary_text", "")
+            if summary:
+                # 只取前两行或前 200 字符作为预览，终端不刷屏
+                preview = summary[:300].replace("\n", " ")
+                print(f"  summary: {preview}{'…' if len(summary) > 300 else ''}")
         else:
             print(f"  skipped: {record.get('reason')}")
-        return "handled"
+        return ("handled", True)
 
-    if cmd == "/save":
-        if outdir is None:
-            print("  no outdir set — checkpoint not saved")
-            return "handled"
-        path = _save_checkpoint(state, outdir)
-        print(f"  checkpoint saved to {path}")
-        return "handled"
+    # ★ /batchtask — 独立的批量任务，不碰 session state
+    if cmd == "/batchtask":
+        _handle_batchtask_command(state)
+        return "batch_handled"  # 直接返回，不调 or
+
+    # ★ /resume — 在 REPL 内交互式切换到历史 session
+    if cmd == "/resume":
+        sessions = list_sessions()
+        if not sessions:
+            print("  no previous sessions found.")
+            return ("handled", False)
+        print("\n  ── previous sessions ──")
+        for i, s in enumerate(sessions, 1):
+            updated = s.get("updated_at", "?")[:19]
+            model = s.get("model_name") or "-"
+            # 标记当前 session
+            marker = " (*)" if s["session_id"] == state["session_id"] else ""
+            print(f"    {i}. [{s['session_id'][:8]}]  "
+                  f"msgs={s['message_count']}  model={model}  "
+                  f"updated={updated}{marker}")
+        print()
+        while True:
+            try:
+                raw_idx = input("  select (empty to cancel): ").strip()
+            except (KeyboardInterrupt, EOFError):
+                print()
+                return ("handled", False)
+            if not raw_idx:
+                print("  cancelled.")
+                return ("handled", False)
+            try:
+                idx = int(raw_idx)
+            except ValueError:
+                print("  please enter a number.")
+                continue
+            if 1 <= idx <= len(sessions):
+                sid = sessions[idx - 1]["session_id"]
+                print(f"  restoring session {sid[:8]} ...")
+                return load_session(sid)  # ← dict → run_repl 替换 state
+            print(f"  out of range — enter 1-{len(sessions)}.")
 
     print(f"  unknown command '{cmd}'. Type /help for the list.")
-    return "handled"
+    return ("handled", False)
+
+
+def _handle_batchtask_command(state: dict[str, Any]) -> str:
+    """处理 /batchtask 命令：列文件 → 选 → 执行 → 保存结果。
+
+    完全独立，不修改 state/session，结果保存到 DEFAULT_BATCH_OUTPUT_DIR。
+    """
+    import glob
+
+    input_dir = Path(DEFAULT_BATCH_INPUT_DIR)
+    output_dir = Path(DEFAULT_BATCH_OUTPUT_DIR)
+    output_dir.mkdir(parents=True, exist_ok=True)
+
+    # ① 列输入目录所有 .json 文件
+    files = sorted(input_dir.glob("*.json"))
+    if not files:
+        print(f"  no batch JSON files found in {input_dir}")
+        return ("handled", True)
+
+    print(f"\n  ── batch task files ({input_dir}) ──")
+    for i, fp in enumerate(files, 1):
+        # 显示任务数
+        try:
+            raw = read_json(fp)
+            task_count = len(raw.get("tasks") or [])
+        except Exception:
+            task_count = "?"
+        print(f"    {i}. {fp.name}  ({task_count} tasks)")
+    print()
+
+    # ② 用户选择
+    while True:
+        try:
+            raw_idx = input("  select (empty to cancel): ").strip()
+        except (KeyboardInterrupt, EOFError):
+            print()
+            return ("handled", True)
+        if not raw_idx:
+            print("  cancelled.")
+            return ("handled", True)
+        try:
+            idx = int(raw_idx)
+        except ValueError:
+            print("  please enter a number.")
+            continue
+        if 1 <= idx <= len(files):
+            break
+        print(f"  out of range — enter 1-{len(files)}.")
+
+    chosen = files[idx - 1]
+
+    # ③ 读任务列表
+    try:
+        payload = read_json(chosen)
+        tasks = payload.get("tasks") or []
+        if not tasks:
+            print(f"  no tasks in {chosen.name}")
+            return ("handled", True)
+    except Exception as exc:
+        print(f"  failed to read {chosen.name}: {exc}")
+        return ("handled", True)
+
+    defaults = payload.get("shared_defaults") or {}
+    print(f"\n[batch] running {len(tasks)} tasks from {chosen.name}")
+
+    # ④ 直接调公共核心（不经过 run_batch 的 CLI 包装）
+    model_cfg = str(PROJECT_ROOT / "configs" / "model.yaml")
+    tools_cfg = str(PROJECT_ROOT / "configs" / "tools.yaml")
+    result = run_batch_tasks(tasks, model_cfg, tools_cfg,
+                             model_name=defaults.get("model_name"))
+
+    # ⑤ 终端打印
+    for rec in result["records"]:
+        print(f"\n[batch] === {rec['task_id']} ===")
+        print(f"  status: {rec['status']}")
+        print(f"  tool_rounds: {rec.get('tool_rounds')}")
+        print(f"  elapsed_ms: {rec.get('elapsed_ms')}")
+        if rec.get("final_answer"):
+            print(f"  final_answer: {rec['final_answer'][:120]}")
+        if rec.get("error"):
+            print(f"  error: {rec['error']}")
+
+    # ⑥ 保存 JSON 结果到输出目录
+    timestamp = now_iso().replace(":", "-").replace("+", "_")[:19]
+    out_path = output_dir / f"{chosen.stem}_{timestamp}.json"
+    write_json({
+        "source_file": chosen.name,
+        "batch_size": result["batch_size"],
+        "all_ok": result["all_ok"],
+        "elapsed_ms": result["elapsed_ms"],
+        "records": result["records"],
+    }, out_path)
+    print(f"\n  result saved to {out_path}")
+    return ("handled", True)
 
 
 def _run_one_turn(state: dict[str, Any], user_input: str, repl_mode: str,
@@ -1643,6 +1979,15 @@ def _run_one_turn(state: dict[str, Any], user_input: str, repl_mode: str,
 
     state["turn_index"] += 1
 
+    # ★ 累积 token_stats（基于本轮 summary 的 token 用量增量）
+    ts = summary.get("token_stats") or {}
+    if isinstance(ts, dict) and ts:
+        prev = state.get("token_stats") or {}
+        state["token_stats"] = {
+            "input": int(prev.get("input", 0)) + int(ts.get("input", 0)),
+            "output": int(prev.get("output", 0)) + int(ts.get("output", 0)),
+        }
+
     if outdir is not None:
         turn_dir = outdir / f"turn_{state['turn_index']:03d}"
         write_json(state["messages"], turn_dir / "messages.json")
@@ -1663,79 +2008,126 @@ def _run_one_turn(state: dict[str, Any], user_input: str, repl_mode: str,
     return final_answer
 
 
+def _print_history(state: dict[str, Any]) -> None:
+    """恢复 session 后回显历史消息摘要。"""
+    print("\n  ── conversation history ──")
+    for m in state["messages"]:
+        role = m.get("role", "?")
+        content = (m.get("content") or "").strip()
+        if not content and role == "assistant":
+            content = "(tool_call)"
+        elif not content:
+            continue
+        # 只显示 user / assistant 的概要，跳过 system
+        if role == "system":
+            continue
+        preview = content[:80].replace("\n", " ")
+        tag = "user" if role == "user" else "agent"
+        print(f"    [{tag}] {preview}{'…' if len(content) > 80 else ''}")
+    print()
+
+
 def run_repl(first_input_path: str, model_cfg: str, tools_cfg: str, memory_cfg: str,
              prompts_dir: str, repl_mode: str, summary_mode: str,
              compress_keep_last: int, summary_threshold_turns: int,
              outdir: str | None, session_id: str | None = None,
              summary_model_cfg: str | None = None,
-             checkpoint_path: str | None = None) -> dict:
+             resume: bool = False,
+             resume_session_id: str | None = None) -> dict:
+    """多轮 REPL 主循环。
+
+    --resume            → 交互式选择历史 session 恢复
+    --resume-session-id → 直接指定 sid 恢复（跳过交互选择）
+    否则 → 新建 session（每轮自动保存到 SESSION_ROOT/{sid}/session.json）。
+    """
     out = resolve_cli_path(outdir) if outdir else None
-    resume = _load_checkpoint(checkpoint_path) if checkpoint_path else None
+
+    # ① 恢复 or 新建
+    payload: dict | None = None
+    if resume_session_id:
+        # 直接指定 sid
+        payload = load_session(resume_session_id)
+        print(f"[restore] loaded session {resume_session_id[:8]}")
+    elif resume:
+        # 交互式选择
+        payload = _resume_session_interactive()
+
     state = _init_repl_state(
         first_input_path, model_cfg, tools_cfg, memory_cfg,
         prompts_dir, repl_mode, summary_mode, compress_keep_last,
-        summary_threshold_turns, session_id, summary_model_cfg, resume,
+        summary_threshold_turns, session_id, summary_model_cfg,
+        resume_payload=payload,
     )
 
-    ask_for_input = True
-    if checkpoint_path:
-        print(f"[restore] resumed from checkpoint — turn {state['turn_index']}, {len(state['messages'])} messages")
+    is_resumed = payload is not None
+    if is_resumed:
+        print(f"[restore] resumed — turn {state['turn_index']}, {len(state['messages'])} messages")
+        _print_history(state)
     else:
         print(REPL_BANNER)
 
     # First question: consume the pre-seeded user message from runtime_input.json (if any)
+    first_turn_done = False
     if state["messages"] and state["messages"][-1].get("role") == "user":
         first_question = state["messages"][-1].get("content", "").strip()
         if first_question:
             print(f"[user] {first_question}")
-            # The leading user message was already appended by _init_repl_state,
-            # so we run the loop with it directly instead of re-appending.
-            # To avoid a double user slot, pop it here and re-add inside _run_one_turn.
             state["messages"].pop()
             try:
-                _run_one_turn(state, first_question,
-                              repl_mode, out)
+                _run_one_turn(state, first_question, repl_mode, out)
                 _maybe_auto_compress(state)
-                if out is not None:
-                    _save_checkpoint(state, out)
+                save_session(state)  # 每轮结束自动保存
             except KeyboardInterrupt:
-                if out is not None:
-                    _save_checkpoint(state, out)
+                save_session(state)
                 raise
-            is_first_turn = False
-            ask_for_input = True
+            first_turn_done = True
 
-    while ask_for_input:
+    while True:
         try:
             raw = input("\n[you] ").strip()
         except KeyboardInterrupt:
-            if out is not None:
-                path = _save_checkpoint(state, out)
-                print(f"\n  checkpoint saved to {path} (resume with --checkpoint)")
+            path = save_session(state)
+            print(f"\n  session saved to {path} (resume with --resume)")
             raise
         except EOFError:
             raw = "/quit"
 
         if not raw:
             continue
-        action = _handle_command(state, raw, out)
-        if action == "quit":
-            if out is not None:
-                _save_checkpoint(state, out)
-                print(f"  checkpoint saved to {out / 'checkpoint.json'}")
-            return {"status": "quit", "session_id": state["session_id"], "turns": state["turn_index"]}
-        if action == "handled":
+        _cmd_result = _handle_command(state, raw, out)
+        if isinstance(_cmd_result, dict):
+            # ★ /resume → payload dict → 替换 state
+            state = _init_state_from_session(
+                _cmd_result, repl_mode, summary_mode,
+                compress_keep_last, summary_threshold_turns, summary_model_cfg,
+            )
+            print(f"[restore] switched to session {state['session_id'][:8]} — "
+                  f"turn {state['turn_index']}, {len(state['messages'])} messages")
+            _print_history(state)
+            save_session(state)
             continue
+        if _cmd_result == "batch_handled":
+            # ★ /batchtask → 完全独立，不保存 session
+            continue
+        # ★ 普通命令 → 元组 (action, dirty)
+        action, dirty = _cmd_result
+        if action == "quit":
+            path = save_session(state)
+            print(f"  session saved to {path}")
+            return {"status": "quit", "session_id": state["session_id"], "turns": state["turn_index"]}
+        if action == "handled" and dirty:
+            # ★ 命令修改了 state（如 /compress /switch /add）→ 落盘
+            save_session(state)
+            continue
+        # ("handled", False) → 没改 state（/help /status）→ 不保存
 
         try:
             _run_one_turn(state, raw, repl_mode, out)
             _maybe_auto_compress(state)
-            if out is not None:
-                _save_checkpoint(state, out)
+            save_session(state)  # 每轮结束自动保存
         except KeyboardInterrupt:
-            if out is not None:
-                path = _save_checkpoint(state, out)
-                print(f"\n  checkpoint saved to {path}")
+            path = save_session(state)
+            print(f"\n  session saved to {path}")
             return {"status": "interrupted", "session_id": state["session_id"], "turns": state["turn_index"]}
 
     return {"status": "done", "session_id": state["session_id"], "turns": state["turn_index"]}
@@ -1743,43 +2135,64 @@ def run_repl(first_input_path: str, model_cfg: str, tools_cfg: str, memory_cfg: 
 
 
 def build_parser() -> argparse.ArgumentParser:
-    parser = argparse.ArgumentParser(description="Run the local Agent message and tool loop.")
+    parser = argparse.ArgumentParser(description="Run the local Agent message and tool loop.",
+                                     formatter_class=argparse.RawDescriptionHelpFormatter,
+                                     epilog="""\
+examples:
+  # 多轮对话（mock 模式，全部默认配置）
+  python %(prog)s --mode advanced_repl
+
+  # 接上次继续（交互式选择 session）
+  python %(prog)s --mode advanced_repl --resume
+
+  # 用真实 LLM 对话
+  python %(prog)s --mode advanced_repl --repl_mode prompt_json
+
+  # 批量任务
+  python %(prog)s --mode advanced_batch --batch_input ../cli_io/batch_input.json
+""")
     parser.add_argument("--input", required=False, default=None,
-                        help="baseline: runtime_input.json (required); advanced_repl/resume: optional base config")
-    parser.add_argument("--tools_config")
-    parser.add_argument("--memory_config")
-    parser.add_argument("--model_config")
+                        help="baseline: runtime_input.json (required); advanced_repl: optional base config")
+    # ★ config 参数全部可选 — 默认走 configs/ 目录（和 Web 共享配置）
+    parser.add_argument("--tools_config", default=None,
+                        help="default: configs/tools.yaml")
+    parser.add_argument("--memory_config", default=None,
+                        help="default: configs/memory.yaml")
+    parser.add_argument("--model_config", default=None,
+                        help="default: configs/model.yaml")
+    parser.add_argument("--outdir", default=None,
+                        help="default: outputs/B1_advanced")
     parser.add_argument("--llm_mode", choices=["mock", "prompt_json"], default=None,
                         help="baseline integrated mode only")
-    parser.add_argument("--outdir", required=True)
 
-    # ── Advanced modes (Slide 14) ──────────────────────────────────────────────
+    # ── Advanced modes ─────────────────────────────────────────────────────────
     parser.add_argument("--mode", default="baseline", required=False,
-                        choices=["baseline", "advanced_repl", "advanced_resume",
-                                 "advanced_batch"],
-                        help="baseline = original single-question (default); advanced_* = new modes (Slide 14)")
+                        choices=["baseline", "advanced_repl", "advanced_batch"],
+                        help="baseline = single-question; advanced_repl = multi-turn; advanced_batch = batch tasks")
     parser.add_argument("--session_id", default=None,
-                        help="advanced_repl: stable id used for checkpoint naming / resume")
-    parser.add_argument("--checkpoint", default=None,
-                        help="advanced_resume: checkpoint.json from a prior repl session")
+                        help="advanced_repl: stable id used for new session naming")
+    parser.add_argument("--resume", action="store_true", default=False,
+                        help="advanced_repl: 交互式选择历史 session 恢复")
+    parser.add_argument("--resume-session-id", default=None,
+                        help="advanced_repl: 直接指定 sid 恢复（跳过交互选择）")
     parser.add_argument("--batch_input", default=None,
                         help='advanced_batch: path to JSON {"tasks": [...]}')
     parser.add_argument("--parallel", default=1, type=int,
                         help="advanced_batch: number of concurrent tasks (default 1)")
-    parser.add_argument("--repl_mode", default="mock",
+    parser.add_argument("--repl_mode", default="prompt_json",
                         choices=["mock", "prompt_json"],
-                        help="advanced_repl: per-turn LLM mode")
-    parser.add_argument("--summary_mode", default="off",
+                        help="advanced_repl: per-turn LLM mode (default prompt_json = 真模型)")
+    parser.add_argument("--summary_mode", default="prompt_json",
                         choices=["off", "mock", "prompt_json"],
-                        help="advanced_repl: history-compression mode (off / mock / prompt_json)")
+                        help="advanced_repl: history-compression mode (default prompt_json)")
     parser.add_argument("--summary_model_cfg", default=None,
                         help="advanced_repl: separate model config for summarisation")
     parser.add_argument("--prompts_dir", default=None,
-                        help="advanced_repl: directory holding *.txt system-prompt templates")
-    parser.add_argument("--compress_keep_last", default=2, type=int,
-                        help="advanced_repl: turns to preserve verbatim when compressing")
+                        help="advanced_repl: system-prompt templates dir (default prompts/advanced)")
+    parser.add_argument("--compress_keep_last", default=0, type=int,
+                        help="advanced_repl: turns to preserve verbatim when compressing (default 0 = 全部压成一条摘要)")
     parser.add_argument("--summary_threshold_turns", default=6, type=int,
-                        help="advanced_repl: auto-compress once user turns >= this value")
+                        help="advanced_repl: auto-compress once user turns >= this value (default 6)")
     return parser
 
 
@@ -1819,22 +2232,10 @@ def main(argv: list[str] | None = None) -> int:
                 args.compress_keep_last, args.summary_threshold_turns,
                 outdir, session_id=args.session_id,
                 summary_model_cfg=summary_model_cfg,
+                resume=args.resume,
+                resume_session_id=args.resume_session_id,
             )
             print(f"\n[done] session finished — turns={result['turns']}")
-            return 0
-
-        if args.mode == "advanced_resume":
-            summary_model_cfg = args.summary_model_cfg or model_cfg
-            result = run_repl(
-                args.input,
-                model_cfg, tools_cfg, memory_cfg, prompts_dir,
-                args.repl_mode, args.summary_mode,
-                args.compress_keep_last, args.summary_threshold_turns,
-                outdir, session_id=args.session_id,
-                summary_model_cfg=summary_model_cfg,
-                checkpoint_path=args.checkpoint,
-            )
-            print(f"\n[done] resume session finished — turns={result['turns']}")
             return 0
 
         if args.mode == "advanced_batch":

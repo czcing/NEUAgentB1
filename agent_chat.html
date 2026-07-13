@@ -1208,11 +1208,13 @@ async function api(method, path, body, timeoutMs = 8000) {
   clearTimeout(timer);
   if (!r.ok) {
     let msg = 'HTTP ' + r.status;
+    // ★ 先读 body 成 text，再尝试 JSON 解析（避免二次读 body → "stream already read"）
+    const text = await r.text();
     try {
-      const j = await r.json();
+      const j = JSON.parse(text);
       msg = j.detail || j.message || msg;
     } catch (e) {
-      msg += ' — ' + (await r.text()).slice(0, 500);  // ★ 限制大小防 OOM
+      msg += ' — ' + text.slice(0, 500);
     }
     throw new Error(msg);
   }

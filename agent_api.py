@@ -39,7 +39,12 @@ from common.logging_utils import now_iso
 from common.path_utils import resolve_cli_path
 
 # ── Baseline internals (code/b1_agent_runtime.py) ─────────────────────────
-from b1_agent_runtime import run_single_turn, run_batch_tasks
+# ★ 全部加 _ 前缀 → 避免和本模块同名 route handler (list_sessions / delete_session) 冲突
+from b1_agent_runtime import (run_single_turn, run_batch_tasks,
+                               save_session as _b1_save_session,
+                               list_sessions as _b1_list_sessions,
+                               load_session as _b1_load_session,
+                               delete_session as _b1_delete_session)
 
 # ---------------------------------------------------------------------------
 # Application
@@ -50,16 +55,14 @@ app = FastAPI(title="B1 Agent Web API", version="1.0.0")
 def _persist_session(sid: str) -> None:
     """把 session 写到磁盘（供刷新/恢复）。
 
-    内部状态字段（以 _ 开头）不序列化 — 如 _plan_state 含 threading.Event。
+    委托给 B1 统一的 save_session()：
+      - 落盘位置  WEB_SESSION_ROOT/{sid}/session.json
+      - 过滤内部字段（_ 开头，如 _plan_state 含 threading.Event）
     """
     session = sessions.get(sid)
     if session is None:
         return
-    outdir = WEB_SESSION_ROOT / sid
-    outdir.mkdir(parents=True, exist_ok=True)
-    # ★ 过滤掉内部状态字段（不可序列化 + 无需持久化）
-    serializable = {k: v for k, v in session.items() if not k.startswith("_")}
-    write_json(serializable, outdir / "session.json")
+    _b1_save_session(session, root=WEB_SESSION_ROOT)
 
 app_dir = Path(__file__).resolve().parent
 app.mount("/static", StaticFiles(directory=str(app_dir)), name="static")
@@ -84,7 +87,8 @@ def record_event(task_id: str, ev: dict) -> None:
 
 import threading as _threading  # 延迟导入 threading
 
-WEB_SESSION_ROOT = PROJECT_ROOT / "outputs" / "web_sessions"
+# ★ 统一 session 存储根目录（CLI & Web 共享 outputs/sessions/）
+WEB_SESSION_ROOT = PROJECT_ROOT / "outputs" / "sessions"
 
 
 def _new_task(session_id: str, kind: str) -> dict[str, Any]:
@@ -266,24 +270,18 @@ def _init_messages(req: CreateSessionReq) -> list[dict]:
 @app.on_event("startup")
 def _load_sessions_from_disk() -> None:
     """Server 启动时把之前落盘的 sessions 重新加载到内存。"""
-    if not WEB_SESSION_ROOT.is_dir():
-        return
+    items = _b1_list_sessions(root=WEB_SESSION_ROOT)
     loaded = 0
-    for d in WEB_SESSION_ROOT.iterdir():
-        if not d.is_dir():
-            continue
-        meta = d / "session.json"
-        if not meta.is_file():
-            continue
+    for info in items:
+        sid = info["session_id"]
         try:
-            rec = read_json(meta)
-            sid = rec.get("session_id")
-            if sid and isinstance(rec.get("messages"), list):
+            rec = _b1_load_session(sid, root=WEB_SESSION_ROOT)
+            if isinstance(rec.get("messages"), list):
                 sessions[sid] = rec
                 loaded += 1
             # tasks 不再恢复（已全部执行完毕）
         except Exception as exc:
-            print(f"[startup] skip {d.name}: {exc}", file=sys.stderr)
+            print(f"[startup] skip {sid}: {exc}", file=sys.stderr)
     if loaded:
         print(f"[startup] restored {loaded} sessions from disk", file=sys.stderr)
 
@@ -712,17 +710,22 @@ def get_session(sid: str) -> dict:
     if sid not in sessions:
         raise HTTPException(404, "session not found")
     s = sessions[sid]
-    return {"session_id": sid, "messages": s["messages"], "status": s["status"],
-            "template_key": s["template_key"], "toolset": s["toolset"],
-            "max_turns": s["max_turns"], "repl_mode": s.get("repl_mode", "mock"),
-            "model_name": s.get("model_name"), "token_stats": s.get("token_stats"),
-            "updated_at": s["updated_at"]}
+    # ★ .get() 带默认值 — CLI session 可能缺 status / max_turns / template_key 等
+    return {"session_id": sid,
+            "messages": s.get("messages", []),
+            "status": s.get("status", "idle"),
+            "template_key": s.get("template_key"),
+            "toolset": s.get("toolset", "basic_tools"),
+            "max_turns": s.get("max_turns", 5),
+            "repl_mode": s.get("repl_mode", "mock"),
+            "model_name": s.get("model_name"),
+            "token_stats": s.get("token_stats"),
+            "updated_at": s.get("updated_at")}
 
 
 @app.delete("/api/sessions/{sid}")
 def delete_session(sid: str) -> dict:
-    """Delete session from memory + remove disk directory."""
-    import shutil
+    """Delete session from memory + remove disk directory（委托 B1 delete_session）。"""
     if sid not in sessions:
         raise HTTPException(404, "session not found")
     sessions.pop(sid, None)
@@ -731,9 +734,8 @@ def delete_session(sid: str) -> dict:
     for tid in orphaned_task_ids:
         tasks.pop(tid, None)
         task_events.pop(tid, None)
-    session_dir = WEB_SESSION_ROOT / sid
-    if session_dir.is_dir():
-        shutil.rmtree(session_dir, ignore_errors=True)
+    # 删磁盘（B1 统一函数）
+    _b1_delete_session(sid, root=WEB_SESSION_ROOT)
     return {"ok": True, "deleted": sid}
 
 
@@ -840,12 +842,12 @@ async def _run_turn(task_id: str, sid: str, user_input: str) -> None:
     try:
         summary: dict = await asyncio.to_thread(
             run_single_turn,
-            session["messages"],
+            session.get("messages", []),
             model_cfg,
             tools_cfg,
-            session["toolset"],
-            session["toolset"],
-            session["max_turns"],
+            session.get("toolset", "basic_tools"),
+            session.get("toolset", "basic_tools"),
+            session.get("max_turns", 5),
             str(session.get("repl_mode", "mock")),
             None,          # outdir=None → 不写诊断文件到 web_sessions
             None,          # event_callback: None (polling mode)
